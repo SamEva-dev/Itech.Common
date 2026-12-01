@@ -6,6 +6,9 @@ namespace Itech.Security.AuthGate;
 public sealed record AuthGateOidcSettings(string Issuer, string Audience, string ClientId,
     bool AllowMissingClientBinding = false, int SessionTimeoutSeconds = 5)
 {
+    // Explicit opt-in; never set for privileged/platform clients.
+    public string? AdditionalClientId { get; init; }
+
     public static AuthGateOidcSettings FromConfiguration(IConfiguration section) => new(
         section["Issuer"] ?? string.Empty, section["Audience"] ?? string.Empty,
         section["ClientId"] ?? string.Empty, section.GetValue<bool>("AllowMissingClientBinding"),
@@ -16,7 +19,9 @@ public sealed record AuthGateOidcSettings(string Issuer, string Audience, string
         if (!Uri.TryCreate(Issuer, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
             uri.AbsolutePath != "/" || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
             !string.Equals(Issuer, Issuer.Trim(), StringComparison.Ordinal) ||
-            !ValidIdentifier(Audience) || !ValidIdentifier(ClientId) || SessionTimeoutSeconds is < 1 or > 30)
+            !ValidIdentifier(Audience) || !ValidIdentifier(ClientId) || SessionTimeoutSeconds is < 1 or > 30 ||
+            (AdditionalClientId is not null && (!ValidIdentifier(AdditionalClientId) ||
+                AllowMissingClientBinding || string.Equals(ClientId, AdditionalClientId, StringComparison.Ordinal))))
             throw new InvalidOperationException("Invalid AuthGate OIDC resource configuration.");
     }
 

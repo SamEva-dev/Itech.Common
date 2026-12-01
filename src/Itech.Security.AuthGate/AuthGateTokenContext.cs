@@ -18,8 +18,13 @@ public sealed record AuthGateTokenContext(Guid UserId, string Audience, string C
             ids.Length != 1 || string.IsNullOrWhiteSpace(ids[0]) || clients.Length > 1 || parties.Length > 1)
             return null;
         var bindings = clients.Concat(parties).ToArray();
-        if ((bindings.Length == 0 && !settings.AllowMissingClientBinding) ||
-            bindings.Any(c => !string.Equals(c, settings.ClientId, StringComparison.Ordinal))) return null;
-        return new(userId, audiences[0], settings.ClientId, ids[0]);
+        if (bindings.Length == 0)
+            return settings.AllowMissingClientBinding && settings.AdditionalClientId is null
+                ? new(userId, audiences[0], settings.ClientId, ids[0]) : null;
+        var client = bindings[0];
+        if (bindings.Any(c => !string.Equals(c, client, StringComparison.Ordinal)) ||
+            (!string.Equals(client, settings.ClientId, StringComparison.Ordinal) &&
+             !string.Equals(client, settings.AdditionalClientId, StringComparison.Ordinal))) return null;
+        return new(userId, audiences[0], client, ids[0]);
     }
 }

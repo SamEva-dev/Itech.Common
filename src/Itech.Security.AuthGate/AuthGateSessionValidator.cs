@@ -18,7 +18,7 @@ public sealed class AuthGateSessionValidator(IHttpClientFactory factory, ILogger
 
     public Task<AuthGateSessionState> ValidatePlatformAsync(AuthGateOidcSettings settings,
         string authorization, Guid subject, CancellationToken cancellationToken = default) =>
-        subject == Guid.Empty || settings.AllowMissingClientBinding
+        subject == Guid.Empty || settings.AllowMissingClientBinding || settings.AdditionalClientId is not null
             ? Task.FromResult(AuthGateSessionState.Rejected)
             : ValidateCoreAsync(settings, authorization, subject, cancellationToken);
 

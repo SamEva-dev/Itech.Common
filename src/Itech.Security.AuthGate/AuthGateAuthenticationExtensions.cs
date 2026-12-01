@@ -24,7 +24,7 @@ public static class AuthGateAuthenticationExtensions
     public static AuthenticationBuilder AddAuthGatePlatformOidc(this AuthenticationBuilder builder,
         string scheme, AuthGateOidcSettings settings)
     {
-        if (settings.AllowMissingClientBinding)
+        if (settings.AllowMissingClientBinding || settings.AdditionalClientId is not null)
             throw new InvalidOperationException("Platform OIDC requires a dedicated client binding.");
         return AddOidcCore(builder, scheme, settings, platform: true);
     }
