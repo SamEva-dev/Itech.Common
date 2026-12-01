@@ -22,6 +22,7 @@
     "projects/authgate/src/lib/authgate-access-core.ts",
     "projects/authgate/src/lib/authgate-access-transport.ts",
     "projects/authgate/src/lib/authgate-logout-core.ts",
-    "projects/authgate/src/lib/authgate-session-monitor.ts"
+    "projects/authgate/src/lib/authgate-session-monitor.ts",
+    "projects/authgate/src/lib/authgate-hybrid-mode.ts"
   ]
 }

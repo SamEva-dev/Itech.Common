@@ -18,17 +18,18 @@ async function jwt(nonce,claims={},headers={},badSignature=false){
 }
 function harness(opts={}){
  const store=new Map(), calls=[]; let current=base.appOrigin+'/login', navigation='', time=now;
+ const authorizationUrl=()=>{const u=new URL(navigation);return u.pathname==='/oidc/session/login'?new URL(u.searchParams.get('returnUrl'),u.origin):u;};
  const browser={storage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)},crypto:webcrypto,currentUrl:()=>current,replaceUrl:p=>{current=base.appOrigin+p;},navigate:u=>navigation=u,now:()=>time,
  fetch:async(url,init)=>{calls.push({url,init}); if(url===base.authority+'connect/token'){
    if(opts.failToken) return new Response('error',{status:503});
-   const nonce=new URL(navigation).searchParams.get('nonce');
+   const nonce=authorizationUrl().searchParams.get('nonce');
    const id=await jwt(nonce,opts.claims,opts.headers,opts.badSignature);
    return Response.json({access_token:'opaque-access-token',id_token:id,token_type:'Bearer',expires_in:600,...opts.token});
  } if(url===base.authority+'.well-known/openid-configuration') return Response.json({issuer:base.authority,authorization_endpoint:base.authority+'connect/authorize',token_endpoint:base.authority+'connect/token',jwks_uri:base.authority+'.well-known/jwks',...(navigation ? opts.discovery : opts.probeDiscovery)});
  if(url===base.authority+'.well-known/jwks')return Response.json({keys:opts.keys?opts.keys(jwk):[jwk]});
  throw new Error('unexpected network');}};
  const client=new AuthGateOidcClient(config,browser);
- return {client,browser,store,calls,url:()=>new URL(navigation),current:()=>current,advance:n=>time+=n,callback:(patch={},fragment='')=>{const q=new URLSearchParams({code:'code123',state:new URL(navigation).searchParams.get('state'),iss:base.authority,...patch});current=base.redirectUri+'?'+q+fragment;},setCurrent:v=>current=v};
+ return {client,browser,store,calls,url:()=>new URL(navigation),current:()=>current,advance:n=>time+=n,callback:(patch={},fragment='')=>{const q=new URLSearchParams({code:'code123',state:authorizationUrl().searchParams.get('state'),iss:base.authority,...patch});current=base.redirectUri+'?'+q+fragment;},setCurrent:v=>current=v};
 }
 async function started(opts){const h=harness(opts);await h.client.start('/dashboard?tab=one');h.callback();h.calls.length=0;return h;}
 const rejected = p=>assert.rejects(p,e=>e.name==='AuthGateProtocolError' && /^AUTHGATE_OIDC_/.test(e.message));
@@ -54,3 +55,23 @@ test('invalid max_age rejected',async()=>{const h=harness();await assert.rejects
  test('wrong discovery metadata prevents navigation',async()=>{const h=harness({probeDiscovery:{issuer:'https://wrong.invalid/'}});await assert.rejects(h.client.start('/'),e=>e.code==='AUTHGATE_OIDC_UNAVAILABLE');assert.equal(h.store.size,0);assert.throws(h.url);});
  test('probe uses no credentials or login hint',async()=>{const h=harness();await h.client.start('/',undefined,{loginHint:'person@example.invalid'});assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,base.authority+'.well-known/openid-configuration');assert.equal(h.calls[0].init.credentials,'omit');assert.equal(h.calls[0].init.cache,'no-store');});
  test('503 discovery prevents navigation',async()=>{const h=harness();h.browser.fetch=async()=>new Response('unavailable',{status:503});await assert.rejects(h.client.start('/'),e=>e.code==='AUTHGATE_OIDC_UNAVAILABLE');assert.equal(h.store.size,0);assert.throws(h.url);});
+
+// Manual credentials must not change the default SSO path or its callback validation.
+test('interactive login opens first-party form with exact PKCE authorization request', async()=>{
+ const h=harness();await h.client.start('/dashboard',undefined,{loginHint:'person@example.invalid',interactiveLogin:true});
+ const outer=h.url(),inner=new URL(outer.searchParams.get('returnUrl'),outer.origin);
+ const tx=JSON.parse([...h.store.values()][0]);
+ assert.equal(outer.origin,'https://auth.example.invalid');assert.equal(outer.pathname,'/oidc/session/login');
+ assert.deepEqual([...outer.searchParams.keys()],['returnUrl']);assert.equal(inner.pathname,'/connect/authorize');
+ assert.equal(inner.searchParams.get('login_hint'),'person@example.invalid');assert.equal(inner.searchParams.get('client_id'),base.clientId);
+ assert.equal(inner.searchParams.get('state'),tx.state);assert.equal(inner.searchParams.get('nonce'),tx.nonce);
+ assert.equal(inner.searchParams.get('code_challenge'),createHash('sha256').update(tx.verifier).digest('base64url'));
+ assert.equal(inner.searchParams.get('code_challenge_method'),'S256');assert.equal(inner.searchParams.has('prompt'),false);
+ assert.equal(inner.searchParams.has('max_age'),false);assert.equal(h.calls.length,1);
+ assert.ok(![...h.store.values()][0].includes('person@example.invalid'));
+ h.callback();assert.equal((await h.client.complete()).returnUrl,'/dashboard');assert.equal(h.store.size,0);
+});
+test('interactive callback with wrong state is rejected before exchange',async()=>{const h=harness();await h.client.start('/',undefined,{interactiveLogin:true});h.callback({state:'bad'});h.calls.length=0;await rejected(h.client.complete());assert.equal(h.calls.length,0);});
+test('interactive login fails closed if discovery unavailable',async()=>{const h=harness({probeDiscovery:{issuer:'https://evil.invalid/'}});await rejected(h.client.start('/',undefined,{interactiveLogin:true}));assert.equal(h.store.size,0);assert.throws(h.url);});
+test('interactive and max_age cannot be combined',async()=>{const h=harness();await rejected(h.client.start('/',undefined,{interactiveLogin:true,maxAgeSeconds:1}));assert.equal(h.store.size,0);});
+test('invalid interactive flag rejected',async()=>{const h=harness();await rejected(h.client.start('/',undefined,{interactiveLogin:false}));assert.equal(h.store.size,0);});

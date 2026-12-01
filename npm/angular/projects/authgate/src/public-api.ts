@@ -16,3 +16,5 @@ export * from './lib/authgate-bound-session';
 
 export * from './lib/authgate-ui-copy';
 export * from './lib/authgate-status.component';
+
+export * from './lib/authgate-hybrid-mode';

@@ -47,6 +47,8 @@ export interface AuthGateLoginResult {
 export interface AuthGateStartOptions {
   readonly loginHint?: string;
   readonly maxAgeSeconds?: 1;
+  /** Open the first-party credential form even if an SSO cookie already exists. */
+  readonly interactiveLogin?: true;
 }
 interface Transaction {
   readonly state: string; readonly nonce: string; readonly verifier: string;
@@ -80,6 +82,9 @@ export class AuthGateOidcClient {
         if (typeof options.loginHint !== 'string' || options.loginHint.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(options.loginHint) || /[\u0000-\u001f\u007f]/.test(options.loginHint)) return fail(AuthGateErrorCode.OidcTransactionInvalid);
         url.searchParams.set('login_hint', options.loginHint);
       }
+      if (options.interactiveLogin !== undefined &&
+          (options.interactiveLogin !== true || options.maxAgeSeconds !== undefined))
+        return fail(AuthGateErrorCode.OidcTransactionInvalid);
       if (options.maxAgeSeconds !== undefined) {
         if (options.maxAgeSeconds !== 1) return fail(AuthGateErrorCode.OidcTransactionInvalid);
         url.searchParams.set('max_age', '1');
@@ -103,7 +108,15 @@ export class AuthGateOidcClient {
       }
       if (signal?.aborted || tx.logoutEpoch !== this.browser.logoutEpoch?.()) return fail(AuthGateErrorCode.SessionCancelled);
       this.browser.storage.setItem(this.key, JSON.stringify(tx));
-      try { this.browser.navigate(url.href); } catch { this.browser.storage.removeItem(this.key); return fail(AuthGateErrorCode.OidcUnavailable); }
+      // The interactive route uses the same PKCE transaction, but explicitly opens
+      // the provider credential form instead of consulting its existing SSO cookie.
+      // AuthGate validates the local returnUrl and enforces password, MFA and admin grants.
+      let navigation = url;
+      if (options.interactiveLogin === true) {
+        navigation = new URL('oidc/session/login', this.config.authority);
+        navigation.searchParams.set('returnUrl', url.pathname + url.search);
+      }
+      try { this.browser.navigate(navigation.href); } catch { this.browser.storage.removeItem(this.key); return fail(AuthGateErrorCode.OidcUnavailable); }
     } catch (error) {
       if (error instanceof AuthGateProtocolError) throw error;
       return fail(AuthGateErrorCode.OidcUnavailable);
