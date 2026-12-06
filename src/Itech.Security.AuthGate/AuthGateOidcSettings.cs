@@ -9,6 +9,9 @@ public sealed record AuthGateOidcSettings(string Issuer, string Audience, string
     // Explicit opt-in; never set for privileged/platform clients.
     public string? AdditionalClientId { get; init; }
 
+    // Opt-in for ordinary application sessions only; no completed-result cache.
+    public bool CoalesceConcurrentSessionChecks { get; init; }
+
     public static AuthGateOidcSettings FromConfiguration(IConfiguration section) => new(
         section["Issuer"] ?? string.Empty, section["Audience"] ?? string.Empty,
         section["ClientId"] ?? string.Empty, section.GetValue<bool>("AllowMissingClientBinding"),

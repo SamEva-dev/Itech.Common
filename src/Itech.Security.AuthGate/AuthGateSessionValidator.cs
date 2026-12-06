@@ -12,9 +12,70 @@ public sealed class AuthGateSessionValidator(IHttpClientFactory factory, ILogger
 {
     internal const string HttpClientName = "Itech.Security.AuthGate.Session";
 
+    private const int MaxConcurrentBindings = 256;
+    private readonly object flightGate = new();
+    private readonly Dictionary<(AuthGateOidcSettings Settings, string TokenDigest), TaskCompletionSource<AuthGateSessionState>> flights = new();
+
     public Task<AuthGateSessionState> ValidateAsync(AuthGateOidcSettings settings,
         string authorization, CancellationToken cancellationToken = default) =>
-        ValidateCoreAsync(settings, authorization, null, cancellationToken);
+        settings.CoalesceConcurrentSessionChecks
+            ? ValidateCoalescedAsync(settings, authorization, cancellationToken)
+            : ValidateCoreAsync(settings, authorization, null, cancellationToken);
+
+    private Task<AuthGateSessionState> ValidateCoalescedAsync(AuthGateOidcSettings settings,
+        string authorization, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        settings.Validate();
+        if (!TryReadBearer(authorization, out var header))
+            return Task.FromResult(AuthGateSessionState.Rejected);
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(header!.Parameter!)));
+        var key = (settings, digest);
+        TaskCompletionSource<AuthGateSessionState> flight;
+        bool start = false;
+        lock (flightGate)
+        {
+            if (flights.TryGetValue(key, out var existing)) flight = existing;
+            else
+            {
+                if (flights.Count >= MaxConcurrentBindings)
+                    return Task.FromResult(AuthGateSessionState.Unavailable);
+                flight = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                flights.Add(key, flight);
+                start = true;
+            }
+        }
+        if (start) _ = CompleteFlightAsync(key, header!.ToString(), flight);
+        // A cancelled HTTP request must not cancel other callers. The shared request
+        // is independently bounded by SessionTimeoutSeconds in ValidateCoreAsync.
+        return flight.Task.WaitAsync(cancellationToken);
+    }
+
+    private async Task CompleteFlightAsync((AuthGateOidcSettings Settings, string TokenDigest) key,
+        string authorization, TaskCompletionSource<AuthGateSessionState> flight)
+    {
+        var result = AuthGateSessionState.Unavailable;
+        try { result = await ValidateCoreAsync(key.Settings, authorization, null, CancellationToken.None); }
+        catch (Exception ex)
+        {
+            logger.LogWarning("AuthGate shared session validation unavailable ({ErrorType}).", ex.GetType().Name);
+        }
+        finally
+        {
+            lock (flightGate)
+            {
+                flights.Remove(key);
+                flight.TrySetResult(result);
+            }
+        }
+    }
+
+    private static bool TryReadBearer(string authorization, out AuthenticationHeaderValue? header) =>
+        AuthenticationHeaderValue.TryParse(authorization, out header) &&
+        string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) &&
+        !string.IsNullOrWhiteSpace(header.Parameter) && header.Parameter.Length <= 16 * 1024 &&
+        !header.Parameter.Any(c => char.IsWhiteSpace(c) || char.IsControl(c));
 
     public Task<AuthGateSessionState> ValidatePlatformAsync(AuthGateOidcSettings settings,
         string authorization, Guid subject, CancellationToken cancellationToken = default) =>
@@ -26,9 +87,7 @@ public sealed class AuthGateSessionValidator(IHttpClientFactory factory, ILogger
         string authorization, Guid? platformSubject, CancellationToken cancellationToken)
     {
         settings.Validate();
-        if (!AuthenticationHeaderValue.TryParse(authorization, out var header) ||
-            !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrWhiteSpace(header.Parameter) || header.Parameter.Length > 16 * 1024 || header.Parameter.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+        if (!TryReadBearer(authorization, out var header))
             return AuthGateSessionState.Rejected;
         try
         {
@@ -39,7 +98,7 @@ public sealed class AuthGateSessionValidator(IHttpClientFactory factory, ILogger
                 ? new Uri(new Uri(settings.Issuer, UriKind.Absolute), "/api/oidc/platform/session/validate")
                 : settings.SessionEndpoint;
             using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
-            request.Headers.Authorization = header;
+            request.Headers.Authorization = header!;
             request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token);
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
