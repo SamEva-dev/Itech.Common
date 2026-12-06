@@ -12,6 +12,9 @@ public sealed record AuthGateOidcSettings(string Issuer, string Audience, string
     // Opt-in for ordinary application sessions only; no completed-result cache.
     public bool CoalesceConcurrentSessionChecks { get; init; }
 
+    // Opt-in: preserve fail-closed while reporting a temporary authority outage as 503.
+    public bool DistinguishSessionUnavailable { get; init; }
+
     public static AuthGateOidcSettings FromConfiguration(IConfiguration section) => new(
         section["Issuer"] ?? string.Empty, section["Audience"] ?? string.Empty,
         section["ClientId"] ?? string.Empty, section.GetValue<bool>("AllowMissingClientBinding"),

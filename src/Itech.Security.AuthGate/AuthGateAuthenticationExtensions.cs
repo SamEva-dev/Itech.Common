@@ -1,6 +1,7 @@
 using System.IdentityModel.Tokens.Jwt;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -78,6 +79,17 @@ public static class AuthGateAuthenticationExtensions
             };
             options.Events = new JwtBearerEvents
             {
+                OnChallenge = async context =>
+                {
+                    if (platform || !settings.DistinguishSessionUnavailable ||
+                        context.AuthenticateFailure is not AuthGateSessionUnavailableException ||
+                        context.Response.HasStarted) return;
+                    context.HandleResponse();
+                    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                    context.Response.Headers.CacheControl = "no-store";
+                    await context.Response.WriteAsJsonAsync(new { code = "AUTHGATE_HTTP_UNAVAILABLE" },
+                        context.HttpContext.RequestAborted);
+                },
                 OnTokenValidated = async context =>
                 {
                     var tokenContext = context.Principal is null ? null : AuthGateTokenContext.Resolve(context.Principal, settings);
@@ -107,7 +119,10 @@ public static class AuthGateAuthenticationExtensions
                         : await validator.ValidateAsync(settings, "Bearer " + token, context.HttpContext.RequestAborted);
                     if (result != AuthGateSessionState.Active)
                     {
-                        context.Fail("AuthGate session invalid or unavailable.");
+                        if (!platform && settings.DistinguishSessionUnavailable && result == AuthGateSessionState.Unavailable)
+                            context.Fail(new AuthGateSessionUnavailableException());
+                        else
+                            context.Fail("AuthGate session invalid or unavailable.");
                         return;
                     }
                     AuthGateConnectionLease.Capture(context.HttpContext,
