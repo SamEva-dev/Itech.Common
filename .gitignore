@@ -17,3 +17,6 @@ coverage/
 .env.*
 !.env.example
 .npmrc.local
+.github/upgrades/scenarios/nuget-package-upgrade/assessment.csv
+.github/upgrades/scenarios/nuget-package-upgrade/assessment.json
+.github/upgrades/scenarios/nuget-package-upgrade/scenario.json
