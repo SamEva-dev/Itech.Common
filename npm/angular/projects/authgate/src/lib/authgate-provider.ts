@@ -32,6 +32,20 @@ export function provideAuthGate(config: AuthGateConfig): EnvironmentProviders {
           currentUrl: () => window.location.href,
           replaceUrl: path => window.history.replaceState(window.history.state, '', path),
           navigate: url => window.location.assign(url), now: () => Date.now(), logoutEpoch: () => epoch.read(),
+          submitApplicationPassword: (url, fields) => {
+            // Top-level browser POST allows the provider to establish its host-only SSO cookie.
+            // Do not fetch tokens, put a password in query parameters or save it in storage.
+            const destination = new URL(url);
+            if (destination.href !== new URL('oidc/session/application-login', validated.authority).href) throw new Error('Invalid destination');
+            const form = document.createElement('form');
+            form.method = 'POST'; form.action = destination.href; form.target = '_self'; form.hidden = true;
+            form.enctype = 'application/x-www-form-urlencoded';
+            for (const [name, value] of Object.entries(fields)) {
+              const input = document.createElement('input'); input.type = 'hidden'; input.name = name; input.value = value; form.append(input);
+            }
+            document.body.append(form);
+            try { form.submit(); } finally { form.remove(); }
+          },
         });
       } catch { throw new AuthGateProtocolError(AuthGateErrorCode.OidcUnavailable); }
     },

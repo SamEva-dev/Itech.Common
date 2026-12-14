@@ -34,6 +34,8 @@ export interface AuthGateOidcBrowser {
   currentUrl(): string;
   replaceUrl(path: string): void;
   navigate(url: string): void;
+  /** Optional top-level POST; credentials are not persisted or sent in a URL. */
+  submitApplicationPassword?(url: string, fields: Readonly<Record<string, string>>): void;
   now(): number;
   /** Optional non-secret cross-tab logout epoch, captured before navigation. */
   logoutEpoch?(): string;
@@ -49,6 +51,8 @@ export interface AuthGateStartOptions {
   readonly maxAgeSeconds?: 1;
   /** Open the first-party credential form even if an SSO cookie already exists. */
   readonly interactiveLogin?: true;
+  /** Explicitly enabled first-party application password flow. Never a password grant. */
+  readonly applicationPassword?: Readonly<{ email: string; password: string; totp?: string }>;
 }
 interface Transaction {
   readonly state: string; readonly nonce: string; readonly verifier: string;
@@ -81,6 +85,18 @@ export class AuthGateOidcClient {
       if (options.loginHint !== undefined) {
         if (typeof options.loginHint !== 'string' || options.loginHint.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(options.loginHint) || /[\u0000-\u001f\u007f]/.test(options.loginHint)) return fail(AuthGateErrorCode.OidcTransactionInvalid);
         url.searchParams.set('login_hint', options.loginHint);
+      }
+      const credentials = options.applicationPassword;
+      if (credentials !== undefined) {
+        if (this.config.clientId !== 'vps-control-center-web' || !this.browser.submitApplicationPassword ||
+            options.interactiveLogin !== undefined || options.maxAgeSeconds !== undefined ||
+            !credentials || typeof credentials.email !== 'string' || credentials.email !== options.loginHint ||
+            typeof credentials.password !== 'string' || credentials.password.length < 1 || credentials.password.length > 256 ||
+            (credentials.totp !== undefined && (typeof credentials.totp !== 'string' || !/^\d{0,8}$/.test(credentials.totp))))
+          return fail(AuthGateErrorCode.OidcTransactionInvalid);
+        // If a fresh provider session could not be established, fail closed instead of opening the old form.
+        url.searchParams.set('prompt', 'none');
+        url.searchParams.set('max_age', '60');
       }
       if (options.interactiveLogin !== undefined &&
           (options.interactiveLogin !== true || options.maxAgeSeconds !== undefined))
@@ -116,7 +132,13 @@ export class AuthGateOidcClient {
         navigation = new URL('oidc/session/login', this.config.authority);
         navigation.searchParams.set('returnUrl', url.pathname + url.search);
       }
-      try { this.browser.navigate(navigation.href); } catch { this.browser.storage.removeItem(this.key); return fail(AuthGateErrorCode.OidcUnavailable); }
+      try {
+        if (credentials) {
+          const destination = new URL('oidc/session/application-login', this.config.authority);
+          this.browser.submitApplicationPassword!(destination.href, { email: credentials.email,
+            password: credentials.password, totp: credentials.totp ?? '', returnUrl: url.pathname + url.search });
+        } else this.browser.navigate(navigation.href);
+      } catch { this.browser.storage.removeItem(this.key); return fail(AuthGateErrorCode.OidcUnavailable); }
     } catch (error) {
       if (error instanceof AuthGateProtocolError) throw error;
       return fail(AuthGateErrorCode.OidcUnavailable);
