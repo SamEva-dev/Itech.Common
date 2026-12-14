@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
     <IsPackable>true</IsPackable>
     <PackageId>PedagoraPilot.Security.Contracts</PackageId>
     <Description>Pedagora Pilot application role and permission contracts.</Description>

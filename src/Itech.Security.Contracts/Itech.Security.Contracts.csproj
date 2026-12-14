@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
     <IsPackable>true</IsPackable>
     <PackageId>Itech.Security.Contracts</PackageId>
     <Description>Product-neutral security and authorization contracts for Itech applications.</Description>

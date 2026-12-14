@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Itech.Common.Observability/Itech.Common.Observability.csproj" />
     <Project Path="src/DriveOS.Security.Contracts/DriveOS.Security.Contracts.csproj" />
     <Project Path="src/Itech.Application.Contracts/Itech.Application.Contracts.csproj" />
     <Project Path="src/Itech.Querying/Itech.Querying.csproj" />
@@ -10,6 +11,7 @@
     <Project Path="src/PedagoraPilot.Security.Contracts/PedagoraPilot.Security.Contracts.csproj" Id="1f8dfd03-331f-42b7-8f33-f0b0817ac788" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/PedagoraPilot.Security.Contracts.Tests/PedagoraPilot.Security.Contracts.Tests.csproj" />
     <Project Path="tests/DriveOS.Security.Contracts.Tests/DriveOS.Security.Contracts.Tests.csproj" />
     <Project Path="tests/Itech.Application.Contracts.Tests/Itech.Application.Contracts.Tests.csproj" />
     <Project Path="tests/Itech.Querying.Tests/Itech.Querying.Tests.csproj" />

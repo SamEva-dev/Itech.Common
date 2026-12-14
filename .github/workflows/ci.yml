@@ -1,49 +1,28 @@
-name: CI
-
+name: Compatibility CI
 on:
-  pull_request:
-    branches:
-      - main
-
   push:
-    branches:
-      - main
-
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build-and-test:
-    name: Build and test
+  validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "9.0.x"
-
-      - name: Restore dependencies
-        run: dotnet restore Itech.Common.slnx
-
-      - name: Build solution
-        run: >-
-          dotnet build Itech.Common.slnx
-          --configuration Release
-          --no-restore
-
-      - name: Run tests
-        run: >-
-          dotnet test Itech.Common.slnx
-          --configuration Release
-          --no-build
-          --no-restore
-          --verbosity normal
+          dotnet-version: |
+            9.0.x
+            10.0.x
+            11.0.x
+      - run: dotnet restore Itech.Common.slnx
+      - run: dotnet build Itech.Common.slnx -c Release --no-restore
+      - run: dotnet test Itech.Common.slnx -c Release --no-build --no-restore
+      - run: dotnet pack Itech.Common.slnx -c Release --no-build --no-restore -o artifacts -p:PackageVersion=7.1.0-preview.1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-packages
+          path: artifacts/*.nupkg
+          if-no-files-found: error
