@@ -19,6 +19,8 @@ export class AuthGateSession {
       schedule: (callback: () => void, delay: number) => { const timer = setTimeout(callback, delay); return () => clearTimeout(timer); },
     };
     this.#core = new AuthGateSessionCore(oidc, clock, next => {
+      // A token rotation republishes the SAME authenticated generation. Signal
+      // equality preserves the workspace while the monitor binds the new bearer.
       state.set(next);
       if (next.status === 'authenticated') this.#monitor?.bind(this.#core.getAccessToken(), next.identity.subject);
       else this.#monitor?.bind(null);
@@ -26,7 +28,8 @@ export class AuthGateSession {
     if (config && typeof window !== 'undefined') {
       this.#monitor = new AuthGateSessionMonitor(clock,
         (token, subject, signal) => verifyAuthGateSession(config, token, subject, window.fetch.bind(window), signal),
-        token => { this.#core.invalidateIfCurrent(token); });
+        token => { this.#core.invalidateIfCurrent(token); },
+        config.sessionValidation !== 'platform' && config.scope.split(' ').includes('offline_access'));
     }
     const reconcile = () => { this.#core.syncLogout(); this.#core.getAccessToken(); this.#monitor?.wake(); };
     const storage = (event: StorageEvent) => { if (event.key === null || event.key === epoch?.key) reconcile(); };

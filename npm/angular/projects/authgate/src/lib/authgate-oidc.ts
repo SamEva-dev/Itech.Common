@@ -40,11 +40,23 @@ export interface AuthGateOidcBrowser {
   /** Optional non-secret cross-tab logout epoch, captured before navigation. */
   logoutEpoch?(): string;
 }
+/** Never persist this credential or expose it through a UI signal. */
+export interface AuthGateRenewalCredential {
+  readonly token: string;
+  readonly nonce: string;
+}
+export interface AuthGateRenewalResult {
+  readonly accessToken: string;
+  readonly expiresIn: number;
+  readonly identity: Readonly<{ subject: string }>;
+  readonly renewal: AuthGateRenewalCredential;
+}
 export interface AuthGateLoginResult {
   readonly accessToken: string;
   readonly expiresIn: number;
   readonly identity: Readonly<{ subject: string }>;
   readonly returnUrl: string;
+  readonly renewal?: AuthGateRenewalCredential;
 }
 export interface AuthGateStartOptions {
   readonly loginHint?: string;
@@ -194,7 +206,15 @@ export class AuthGateOidcClient {
         const expiresIn = token.expires_in - Math.ceil(Math.max(0, this.browser.now() - started) / 1000);
         if (tx.logoutEpoch !== this.browser.logoutEpoch?.()) return fail(AuthGateErrorCode.SessionCancelled);
         if (expiresIn <= 0 || abort.signal.aborted) return invalid();
-        return Object.freeze({ accessToken: token.access_token, expiresIn, identity: Object.freeze({ subject }), returnUrl: safeAuthGateReturnUrl(tx.returnUrl, this.config) });
+        // The application explicitly opts in through offline_access. A new user may
+        // receive a non-renewable token while enrollment is still being established.
+        let renewal: AuthGateRenewalCredential | undefined;
+        if (this.renewable() && token.refresh_token !== undefined) {
+          if (!opaque(token.refresh_token) || !this.validRenewalScope(token.scope)) return invalid();
+          renewal = Object.freeze({token: token.refresh_token, nonce: tx.nonce});
+        }
+        return Object.freeze({ accessToken: token.access_token, expiresIn, identity: Object.freeze({ subject }),
+          returnUrl: safeAuthGateReturnUrl(tx.returnUrl, this.config), ...(renewal ? {renewal} : {}) });
       } finally { clearTimeout(timer); signal?.removeEventListener('abort', cancel); }
     } catch (error) {
       if (error instanceof AuthGateProtocolError) throw error;
@@ -202,9 +222,65 @@ export class AuthGateOidcClient {
       return fail(AuthGateErrorCode.OidcUnavailable);
     }
   }
-  private async json(url: URL, signal: AbortSignal, limit: number, init: RequestInit = {}): Promise<Record<string, unknown>> {
+  private renewable(): boolean {
+    return this.config.sessionValidation !== 'platform' && this.config.scope.split(' ').includes('offline_access');
+  }
+  private validRenewalScope(value: unknown): boolean {
+    if (value === undefined) return true; // omitted scope means unchanged under OAuth 2.0
+    if (typeof value !== 'string') return false;
+    const scopes = value.split(' ');
+    return scopes.includes('offline_access') && scopes.includes('openid') &&
+      new Set(scopes).size === scopes.length && scopes.every(scope => this.config.scope.split(' ').includes(scope));
+  }
+
+  /** A rotated credential is used exactly once. No redirect, persistence or automatic retry.
+   * A lost response is ambiguous: reusing the old refresh token could revoke its entire grant. */
+  async refresh(credential: AuthGateRenewalCredential, subject: string, signal?: AbortSignal): Promise<AuthGateRenewalResult> {
+    if (!this.renewable() || !opaque(credential?.token) || !randomValue(credential?.nonce) || !opaque(subject,255))
+      return fail(AuthGateErrorCode.OidcResponseInvalid);
+    if (signal?.aborted) return fail(AuthGateErrorCode.SessionCancelled);
+    const epoch = this.browser.logoutEpoch?.();
+    const started = this.browser.now();
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    signal?.addEventListener('abort', cancel, {once:true});
+    if (signal?.aborted) cancel();
+    const timer = setTimeout(cancel, 15000);
+    try {
+      if (abort.signal.aborted) return fail(AuthGateErrorCode.SessionCancelled);
+      const token = await this.json(new URL('connect/token', this.config.authority), abort.signal, 65536, {
+        method:'POST', body:new URLSearchParams({grant_type:'refresh_token',client_id:this.config.clientId,
+          refresh_token:credential.token})
+      }, true);
+      if (!opaque(token.access_token) || !opaque(token.refresh_token) || token.refresh_token === credential.token ||
+          typeof token.token_type !== 'string' || token.token_type.toLowerCase() !== 'bearer' ||
+          typeof token.expires_in !== 'number' || !Number.isSafeInteger(token.expires_in) || token.expires_in <= 0 ||
+          token.expires_in > 86400 || !this.validRenewalScope(token.scope)) return invalid();
+      // OIDC refresh can omit an ID token. If present, verify its signature, issuer,
+      // audience, time, optional nonce and continuity of the original subject.
+      if (token.id_token !== undefined && (!opaque(token.id_token) ||
+          await this.verifyIdentity(token.id_token, credential.nonce, token.access_token, abort.signal, true) !== subject)) return invalid();
+      if (signal?.aborted || epoch !== this.browser.logoutEpoch?.()) return fail(AuthGateErrorCode.SessionCancelled);
+      const expiresIn = token.expires_in - Math.ceil(Math.max(0,this.browser.now()-started)/1000);
+      if (abort.signal.aborted) return fail(AuthGateErrorCode.OidcUnavailable);
+      if (!Number.isSafeInteger(expiresIn) || expiresIn <= 0) return invalid();
+      return Object.freeze({accessToken:token.access_token,expiresIn,identity:Object.freeze({subject}),
+        renewal:Object.freeze({token:token.refresh_token,nonce:credential.nonce})});
+    } catch (error) {
+      if (signal?.aborted) return fail(AuthGateErrorCode.SessionCancelled);
+      if (error instanceof AuthGateProtocolError) throw error;
+      return fail(AuthGateErrorCode.OidcUnavailable);
+    } finally { clearTimeout(timer); signal?.removeEventListener('abort',cancel); }
+  }
+  private async json(url: URL, signal: AbortSignal, limit: number, init: RequestInit = {}, refreshExchange = false): Promise<Record<string, unknown>> {
     if (url.origin !== new URL(this.config.authority).origin || url.username || url.password || url.search || url.hash) return invalid();
     const response = await this.browser.fetch(url.href, { ...init, signal, redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', headers: { Accept: 'application/json' } });
+    if (refreshExchange && !response.ok && !response.redirected) {
+      void response.body?.cancel().catch(() => undefined);
+      if ([400,401,403].includes(response.status)) return fail(AuthGateErrorCode.SessionExpired);
+      if ([408,429].includes(response.status) || response.status >= 500) return fail(AuthGateErrorCode.OidcUnavailable);
+      return invalid();
+    }
     if (!response.ok || response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) return invalid();
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -221,7 +297,7 @@ export class AuthGateOidcClient {
       return object(JSON.parse(body));
     } finally { reader.releaseLock(); }
   }
-  private async verifyIdentity(jwt: string, nonce: string, accessToken: string, signal: AbortSignal): Promise<string> {
+  private async verifyIdentity(jwt: string, nonce: string, accessToken: string, signal: AbortSignal, refreshing = false): Promise<string> {
     const parts = jwt.split('.');
     if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return invalid();
     const header = jwtPart(parts[0]), payload = jwtPart(parts[1]);
@@ -243,7 +319,8 @@ export class AuthGateOidcClient {
     const now = Math.floor(this.browser.now() / 1000);
     // A single audience is expected for AuthGate's public SPA ID tokens.
     const audience = payload.aud === this.config.clientId || (Array.isArray(payload.aud) && payload.aud.length === 1 && payload.aud[0] === this.config.clientId);
-    if (payload.iss !== this.config.authority || !audience || (payload.azp !== undefined && payload.azp !== this.config.clientId) || payload.nonce !== nonce ||
+    if (payload.iss !== this.config.authority || !audience || (payload.azp !== undefined && payload.azp !== this.config.clientId) ||
+        ((!refreshing || payload.nonce !== undefined) && payload.nonce !== nonce) ||
         !opaque(payload.sub, 255) || typeof payload.exp !== 'number' || !Number.isSafeInteger(payload.exp) || payload.exp <= now ||
         typeof payload.iat !== 'number' || !Number.isSafeInteger(payload.iat) || payload.iat > now + 30 || payload.iat < now - 600 || payload.exp <= payload.iat ||
         (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || !Number.isSafeInteger(payload.nbf) || payload.nbf > now + 30))) return invalid();

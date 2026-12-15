@@ -1,13 +1,16 @@
 import { AuthGateErrorCode, AuthGateSessionState } from './authgate-contracts';
-import { AuthGateOidcClient, AuthGateProtocolError, AuthGateStartOptions } from './authgate-oidc';
+import { AuthGateOidcClient, AuthGateProtocolError, AuthGateStartOptions, AuthGateRenewalCredential } from './authgate-oidc';
 
-type OidcFlow = Pick<AuthGateOidcClient, 'start' | 'complete' | 'cancelPending'>;
+type OidcFlow = Pick<AuthGateOidcClient, 'start' | 'complete' | 'cancelPending'> & Partial<Pick<AuthGateOidcClient,'refresh'>>;
 export interface AuthGateSessionClock {
   now(): number;
   monotonic(): number;
   schedule(callback: () => void, delayMs: number): () => void;
 }
-interface Credential { token: string; wallDeadline: number; monotonicDeadline: number; }
+interface Credential {
+  token: string; wallDeadline: number; monotonicDeadline: number;
+  renewal?: AuthGateRenewalCredential; refreshLeadMs: number;
+}
 interface Operation<T> { readonly abort: AbortController; readonly promise: Promise<T>; }
 const anonymous = Object.freeze({ status: 'anonymous' } as const);
 const busy = () => new AuthGateProtocolError(AuthGateErrorCode.SessionBusy);
@@ -22,6 +25,7 @@ export class AuthGateSessionCore {
   #cancelTimer?: () => void;
   #start?: Operation<void>;
   #complete?: Operation<string>;
+  #refresh?: Operation<void>;
   #redirectPending = false;
   #destroyed = false;
   #epoch?: string;
@@ -40,10 +44,10 @@ export class AuthGateSessionCore {
     return false;
   }
 
-  get state(): AuthGateSessionState { this.syncLogout(); this.#expireIfNeeded(); return this.#state; }
-  getAccessToken(): string | null { this.syncLogout(); this.#expireIfNeeded(); return this.#credential?.token ?? null; }
+  get state(): AuthGateSessionState { this.syncLogout(); this.#expireIfNeeded(); this.#refreshIfDue(); return this.#state; }
+  getAccessToken(): string | null { this.syncLogout(); this.#expireIfNeeded(); this.#refreshIfDue(); return this.#credential?.token ?? null; }
 
-  /** A fresh top-level code flow; the server's cookie may supply SSO. No silent refresh or retry. */
+  /** An explicit fresh top-level code flow, distinct from automatic in-memory rotation. */
   start(returnUrl?: string, options?: AuthGateStartOptions): Promise<void> {
     if (this.#destroyed) return Promise.reject(cancelled());
     if (!this.syncLogout()) {
@@ -87,12 +91,8 @@ export class AuthGateSessionCore {
         if (abort.signal.aborted) throw cancelled();
         const result = await this.oidc.complete(abort.signal);
         if (abort.signal.aborted || !this.syncLogout()) throw cancelled();
-        const duration = result.expiresIn * 1000 - 5000;
-        if (!Number.isSafeInteger(result.expiresIn) || result.expiresIn > 86400 || duration <= 0 || !result.accessToken || !result.identity.subject)
-          throw new AuthGateProtocolError(AuthGateErrorCode.SessionExpired);
-        const wall = this.clock.now(), monotonic = this.clock.monotonic();
-        if (!Number.isFinite(wall) || !Number.isFinite(monotonic)) throw new AuthGateProtocolError(AuthGateErrorCode.OidcUnavailable);
-        const credential = { token: result.accessToken, wallDeadline: wall + duration, monotonicDeadline: monotonic + duration };
+        if (!result.identity.subject) throw new AuthGateProtocolError(AuthGateErrorCode.SessionExpired);
+        const credential = this.#newCredential(result.accessToken, result.expiresIn, result.renewal);
         this.#credential = credential;
         this.#armExpiry(credential);
         this.#setState({ status: 'authenticated', identity: Object.freeze({ subject: result.identity.subject }) });
@@ -133,6 +133,16 @@ export class AuthGateSessionCore {
   }
   #forgetCredential(): void {
     this.#credential = undefined; this.#cancelTimer?.(); this.#cancelTimer = undefined;
+    this.#refresh?.abort.abort(); this.#refresh = undefined;
+  }
+  #newCredential(token: string, expiresIn: number, renewal?: AuthGateRenewalCredential): Credential {
+    const duration = expiresIn * 1000 - 5000;
+    if (!Number.isSafeInteger(expiresIn) || expiresIn > 86400 || duration <= 0 || !token)
+      throw new AuthGateProtocolError(AuthGateErrorCode.SessionExpired);
+    const wall = this.clock.now(), monotonic = this.clock.monotonic();
+    if (!Number.isFinite(wall) || !Number.isFinite(monotonic)) throw new AuthGateProtocolError(AuthGateErrorCode.OidcUnavailable);
+    return {token,wallDeadline:wall+duration,monotonicDeadline:monotonic+duration,
+      renewal:this.oidc.refresh ? renewal : undefined,refreshLeadMs:Math.min(90000,Math.floor(duration/3))};
   }
   #remaining(c: Credential): number {
     const remaining = Math.min(c.wallDeadline - this.clock.now(), c.monotonicDeadline - this.clock.monotonic());
@@ -143,11 +153,64 @@ export class AuthGateSessionCore {
       this.#forgetCredential(); this.#setState({ status: 'expired' });
     }
   }
+  #refreshIfDue(): void {
+    const current = this.#credential;
+    if (!current?.renewal || !this.oidc.refresh || this.#refresh || this.#destroyed ||
+        this.#state.status !== 'authenticated' || this.#remaining(current) > current.refreshLeadMs ||
+        this.#remaining(current) <= 0) return;
+    const subject = this.#state.identity.subject;
+    const renewal = current.renewal;
+    // Consume this credential locally before any async work. An ambiguous exchange
+    // must not retry a possibly redeemed token, which would trigger family revocation.
+    current.renewal = undefined;
+    const abort = new AbortController();
+    const promise = Promise.resolve().then(async () => {
+      try {
+        if (abort.signal.aborted || !this.syncLogout() || this.#credential !== current) return;
+        const result = await this.oidc.refresh!(renewal,subject,abort.signal);
+        if (abort.signal.aborted || !this.syncLogout() || this.#credential !== current) return;
+        if (this.#remaining(current) <= 0) { this.#expireIfNeeded(); return; }
+        if (result.identity.subject !== subject || !result.renewal?.token ||
+            result.renewal.token === renewal.token || result.renewal.nonce !== renewal.nonce || result.accessToken === current.token)
+          throw new AuthGateProtocolError(AuthGateErrorCode.OidcResponseInvalid);
+        const next = this.#newCredential(result.accessToken,result.expiresIn,result.renewal);
+        this.#refresh = undefined;
+        this.#credential = next;
+        this.#armExpiry(next);
+        // Preserve the exact identity generation so workspace/permissions are not
+        // reset. The facade rebinds online validation to the new bearer token.
+        this.publish(this.#state);
+      } catch (error) {
+        if (abort.signal.aborted || !this.syncLogout() || this.#credential !== current) return;
+        const safe = safeError(error);
+        if (safe.code !== AuthGateErrorCode.OidcUnavailable) {
+          this.#forgetCredential();
+          this.#setState({status:safe.code === AuthGateErrorCode.SessionExpired ? 'expired' : 'unavailable'});
+        }
+        // For network/temporary failure only, retain the still-valid access token.
+        // Its original expiry and online validation are never extended or bypassed.
+      } finally {
+        if (this.#refresh?.abort === abort) {
+          this.#refresh = undefined;
+          if (this.#credential === current) this.#armExpiry(current);
+        }
+      }
+    });
+    this.#refresh = {abort,promise};
+    this.#armExpiry(current);
+  }
   #armExpiry(credential: Credential): void {
+    this.#cancelTimer?.();
+    const remaining = this.#remaining(credential);
+    const delay = credential.renewal && this.oidc.refresh && !this.#refresh
+      ? remaining-credential.refreshLeadMs : remaining;
     this.#cancelTimer = this.clock.schedule(() => {
-      if (this.#credential !== credential) return;
+      if (this.#credential !== credential || !this.syncLogout()) return;
       this.#expireIfNeeded();
-      if (this.#credential === credential) this.#armExpiry(credential);
-    }, Math.max(1, Math.ceil(this.#remaining(credential))));
+      if (this.#credential === credential) {
+        this.#refreshIfDue();
+        if (this.#credential === credential) this.#armExpiry(credential);
+      }
+    }, Math.max(1,Math.ceil(delay)));
   }
 }
