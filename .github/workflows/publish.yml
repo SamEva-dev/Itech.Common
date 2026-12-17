@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # ✅ Seule valeur à modifier avant chaque nouvelle publication
-  PACKAGE_VERSION: "8.0.0"
+  PACKAGE_VERSION: "8.0.1"
 
   SOLUTION_FILE: "Itech.Common.slnx"
   NUGET_SOURCE: "https://api.nuget.org/v3/index.json"

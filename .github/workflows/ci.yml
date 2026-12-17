@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  PACKAGE_VERSION: "8.0.0"
+  PACKAGE_VERSION: "8.0.1"
 jobs:
   validate:
     runs-on: ubuntu-latest
